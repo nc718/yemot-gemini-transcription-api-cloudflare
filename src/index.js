@@ -202,7 +202,7 @@ async function copyRecording(sourcePath, target, token) {
 
 async function transcribeAudio(audio, mimeType, env) {
   const url = new URL(
-    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(env.GEMINI_MODEL || 'gemini-3.6-flash')}:generateContent`
+    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(env.GEMINI_MODEL || 'gemini-3.1-flash-lite')}:generateContent`
   );
   url.searchParams.set('key', env.GEMINI_API_KEY);
 
