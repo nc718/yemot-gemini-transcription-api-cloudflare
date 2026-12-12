@@ -8,7 +8,6 @@
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "create-queues": "wrangler queues create yemot-transcription-jobs && wrangler queues create yemot-transcription-dlq",
-    "create-bucket": "wrangler r2 bucket create yemot-transcripts",
     "test": "node --test"
   },
   "devDependencies": {
