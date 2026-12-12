@@ -1,0 +1,32 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "yemot-gemini-transcription-api",
+  "main": "src/index.js",
+  "compatibility_date": "2026-08-04",
+  "compatibility_flags": ["nodejs_compat"],
+  "vars": {
+    "GEMINI_MODEL": "gemini-3.6-flash"
+  },
+  "r2_buckets": [
+    {
+      "binding": "TRANSCRIPTS_BUCKET",
+      "bucket_name": "yemot-transcripts"
+    }
+  ],
+  "queues": {
+    "producers": [
+      {
+        "binding": "TRANSCRIPTION_JOBS",
+        "queue": "yemot-transcription-jobs"
+      }
+    ],
+    "consumers": [
+      {
+        "queue": "yemot-transcription-jobs",
+        "max_batch_size": 1,
+        "max_retries": 2,
+        "dead_letter_queue": "yemot-transcription-dlq"
+      }
+    ]
+  }
+}
