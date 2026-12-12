@@ -1,5 +1,9 @@
+import { connect } from 'cloudflare:sockets';
+
 const MAX_INLINE_AUDIO_BYTES = 18 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 60_000;
+const SMTP_HOST = 'smtp.gmail.com';
+const SMTP_PORT = 465;
 
 function getSingleQueryValue(params, name) {
   const values = params.getAll(name);
@@ -234,6 +238,176 @@ async function createWordDocument(transcript, username, timestamp) {
   return Packer.toBuffer(document);
 }
 
+function validateEmailAddress(value, name) {
+  if (
+    typeof value !== 'string' ||
+    value.length > 254 ||
+    /[\r\n<>]/.test(value) ||
+    !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)
+  ) {
+    throw new Error(`Invalid ${name} email address`);
+  }
+  return value;
+}
+
+function wrapBase64(value) {
+  return value.match(/.{1,76}/g)?.join('\r\n') || '';
+}
+
+function createEmailMessage({ from, to, username, timestamp, document }) {
+  const boundary = `----=_Yemot_${crypto.randomUUID()}`;
+  const filename = `${username}_${timestamp}.docx`;
+  const encodedFilename = encodeURIComponent(filename);
+  const attachment = wrapBase64(toBase64(new Uint8Array(document)));
+
+  return [
+    `From: <${from}>`,
+    `To: <${to}>`,
+    'Subject: Recording transcription',
+    'MIME-Version: 1.0',
+    `Content-Type: multipart/mixed; boundary="${boundary}"`,
+    '',
+    `--${boundary}`,
+    'Content-Type: text/plain; charset=UTF-8',
+    'Content-Transfer-Encoding: 8bit',
+    '',
+    'The recording transcription is attached as a Word document.',
+    '',
+    `--${boundary}`,
+    'Content-Type: application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'Content-Transfer-Encoding: base64',
+    `Content-Disposition: attachment; filename*=UTF-8''${encodedFilename}`,
+    '',
+    attachment,
+    `--${boundary}--`,
+    ''
+  ].join('\r\n');
+}
+
+async function readSmtpLine(reader, state) {
+  while (true) {
+    const lineEnd = state.buffer.indexOf('\r\n');
+    if (lineEnd !== -1) {
+      const line = state.buffer.slice(0, lineEnd);
+      state.buffer = state.buffer.slice(lineEnd + 2);
+      return line;
+    }
+
+    let timeoutId;
+    let result;
+    try {
+      result = await Promise.race([
+        reader.read(),
+        new Promise((_, reject) => {
+          timeoutId = setTimeout(
+            () => reject(new Error('Timed out waiting for Gmail SMTP response')),
+            REQUEST_TIMEOUT_MS
+          );
+        })
+      ]);
+    } finally {
+      clearTimeout(timeoutId);
+    }
+
+    if (result.done) {
+      throw new Error('Gmail SMTP connection closed unexpectedly');
+    }
+    state.buffer += new TextDecoder().decode(result.value, { stream: true });
+  }
+}
+
+async function readSmtpResponse(reader, state) {
+  const lines = [];
+  let code;
+  while (true) {
+    const line = await readSmtpLine(reader, state);
+    const match = /^(\d{3})([ -])(.*)$/.exec(line);
+    if (!match) {
+      throw new Error('Gmail SMTP returned an invalid response');
+    }
+    code = Number(match[1]);
+    lines.push(line);
+    if (match[2] === ' ') {
+      return { code, lines };
+    }
+  }
+}
+
+async function expectSmtpResponse(reader, state, expectedCodes) {
+  const response = await readSmtpResponse(reader, state);
+  if (!expectedCodes.includes(response.code)) {
+    throw new Error(`Gmail SMTP returned response ${response.code}`);
+  }
+  return response;
+}
+
+async function writeSmtp(writer, value) {
+  await writer.write(new TextEncoder().encode(value));
+}
+
+async function sendTranscriptEmail(job, document, env) {
+  const from = validateEmailAddress(env.GMAIL_USER, 'GMAIL_USER');
+  const to = validateEmailAddress(env.EMAIL_TO, 'EMAIL_TO');
+  const appPassword = env.GMAIL_APP_PASSWORD?.replace(/\s/g, '');
+  if (!appPassword) {
+    throw new Error('Missing required secret: GMAIL_APP_PASSWORD');
+  }
+
+  const socket = connect(
+    { hostname: SMTP_HOST, port: SMTP_PORT },
+    { secureTransport: 'on', allowHalfOpen: false }
+  );
+  let reader;
+  let writer;
+
+  try {
+    await socket.opened;
+    reader = socket.readable.getReader();
+    writer = socket.writable.getWriter();
+    const state = { buffer: '' };
+    const encoder = new TextEncoder();
+
+    await expectSmtpResponse(reader, state, [220]);
+    await writeSmtp(writer, 'EHLO cloudflare-worker\r\n');
+    await expectSmtpResponse(reader, state, [250]);
+
+    await writeSmtp(writer, 'AUTH LOGIN\r\n');
+    await expectSmtpResponse(reader, state, [334]);
+    await writeSmtp(writer, `${toBase64(encoder.encode(from))}\r\n`);
+    await expectSmtpResponse(reader, state, [334]);
+    await writeSmtp(writer, `${toBase64(encoder.encode(appPassword))}\r\n`);
+    await expectSmtpResponse(reader, state, [235]);
+
+    await writeSmtp(writer, `MAIL FROM:<${from}>\r\n`);
+    await expectSmtpResponse(reader, state, [250]);
+    await writeSmtp(writer, `RCPT TO:<${to}>\r\n`);
+    await expectSmtpResponse(reader, state, [250, 251]);
+    await writeSmtp(writer, 'DATA\r\n');
+    await expectSmtpResponse(reader, state, [354]);
+
+    const message = createEmailMessage({
+      from,
+      to,
+      username: job.username,
+      timestamp: job.timestamp,
+      document
+    });
+    const dotStuffedMessage = message.replace(/(^|\r\n)\./g, '$1..');
+    await writeSmtp(writer, `${dotStuffedMessage}.\r\n`);
+    await expectSmtpResponse(reader, state, [250]);
+    await writeSmtp(writer, 'QUIT\r\n');
+    await expectSmtpResponse(reader, state, [221]);
+  } finally {
+    if (reader) {
+      reader.releaseLock();
+    }
+    if (writer) {
+      writer.releaseLock();
+    }
+    socket.close();
+  }
+}
+
 function reportFailure(stage, error) {
   const errorType = error instanceof Error ? error.name : 'UnknownError';
   console.error(JSON.stringify({ event: 'recording_job_failure', stage, errorType }));
@@ -254,18 +428,7 @@ async function processRecording(job, env) {
     const { audio, mimeType } = await downloadRecording(job.recordingPath, env.YEMOT_TOKEN);
     const transcript = await transcribeAudio(audio, mimeType, env);
     const document = await createWordDocument(transcript, job.username, job.timestamp);
-    const key = `transcripts/${job.username}_${job.listAllInformationId}/${job.username}_${job.timestamp}.docx`;
-    await env.TRANSCRIPTS_BUCKET.put(key, document, {
-      httpMetadata: {
-        contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
-      },
-      customMetadata: {
-        username: job.username,
-        listAllInformationId: job.listAllInformationId,
-        timestamp: job.timestamp
-      }
-    });
-    return { ok: true };
+    return { ok: true, document };
   })().then(
     (result) => result,
     (error) => ({ ok: false, error })
@@ -275,34 +438,32 @@ async function processRecording(job, env) {
     primaryCopyTask,
     transcriptionTask
   ]);
-  const failedStages = [];
-
   if (!copyResult.ok) {
-    failedStages.push('copy_to_list_all_information_folder');
     reportFailure('copy_to_list_all_information_folder', copyResult.error);
   }
   if (!transcriptionResult.ok) {
-    failedStages.push('transcribe_or_save_docx_to_r2');
-    reportFailure('transcribe_or_save_docx_to_r2', transcriptionResult.error);
+    reportFailure('transcribe_or_create_docx', transcriptionResult.error);
   }
 
-  if (failedStages.length === 0) {
-    console.info(JSON.stringify({ event: 'recording_job_completed' }));
-    return;
+  if (!copyResult.ok || !transcriptionResult.ok) {
+    try {
+      await copyRecording(
+        job.recordingPath,
+        `ivr2:9/${job.username}${job.timestamp}${extension}`,
+        env.YEMOT_TOKEN
+      );
+      console.info(JSON.stringify({ event: 'recording_job_fallback_copy_completed' }));
+    } catch (error) {
+      reportFailure('fallback_copy_to_folder_9', error);
+    }
   }
 
-  try {
-    await copyRecording(
-      job.recordingPath,
-      `ivr2:9/${job.username}${job.timestamp}${extension}`,
-      env.YEMOT_TOKEN
-    );
-    console.info(JSON.stringify({ event: 'recording_job_fallback_copy_completed' }));
-  } catch (error) {
-    reportFailure('fallback_copy_to_folder_9', error);
+  if (!transcriptionResult.ok) {
+    throw new Error('Recording transcription failed');
   }
 
-  throw new Error(`Recording job failed: ${failedStages.join(', ')}`);
+  await sendTranscriptEmail(job, transcriptionResult.document, env);
+  console.info(JSON.stringify({ event: 'recording_job_completed' }));
 }
 
 function textResponse(body, status = 200) {
@@ -316,7 +477,9 @@ function validateConfiguration(env) {
   const missing = [];
   if (!env.YEMOT_TOKEN) missing.push('YEMOT_TOKEN');
   if (!env.GEMINI_API_KEY) missing.push('GEMINI_API_KEY');
-  if (!env.TRANSCRIPTS_BUCKET) missing.push('TRANSCRIPTS_BUCKET R2 binding');
+  if (!env.GMAIL_USER) missing.push('GMAIL_USER');
+  if (!env.GMAIL_APP_PASSWORD) missing.push('GMAIL_APP_PASSWORD');
+  if (!env.EMAIL_TO) missing.push('EMAIL_TO');
   if (!env.TRANSCRIPTION_JOBS) missing.push('TRANSCRIPTION_JOBS queue binding');
   if (missing.length > 0) {
     throw new Error(`Missing configuration: ${missing.join(', ')}`);
