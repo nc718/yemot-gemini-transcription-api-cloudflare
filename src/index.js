@@ -30,17 +30,53 @@ function getIsraelTimestamp(date = new Date()) {
   return `${parts.year}-${parts.month}-${parts.day}_${parts.hour}-${parts.minute}-${parts.second}-${parts.fractionalSecond}`;
 }
 
-function parseRecordingPath(value) {
-  const file = value;
+function validateRecordingPath(file, parameterName, allowLeadingSlash = false) {
+  const path = allowLeadingSlash ? file.slice(1) : file;
   if (
-    file.startsWith('/') ||
+    (!allowLeadingSlash && file.startsWith('/')) ||
     file.includes('\\') ||
     /[\u0000-\u001f]/.test(file) ||
-    file.split('/').some((part) => part === '.' || part === '..')
+    path === '' ||
+    path.split('/').some((part) => part === '' || part === '.' || part === '..')
   ) {
-    throw new Error('Invalid ApiFile path');
+    throw new Error(`Invalid ${parameterName} path`);
   }
   return file;
+}
+
+function parseRecordingSource(params) {
+  const apiFileValues = params.getAll('ApiFile');
+  const whatValues = params.getAll('what');
+  const hasApiFile = apiFileValues.length > 0;
+  const hasWhat = whatValues.length > 0;
+
+  if (hasApiFile === hasWhat) {
+    throw new Error('Provide exactly one of ApiFile or what');
+  }
+
+  const values = hasApiFile ? apiFileValues : whatValues;
+  const parameterName = hasApiFile ? 'ApiFile' : 'what';
+  if (values.length !== 1 || values[0].trim() === '') {
+    throw new Error(`Missing or invalid ${parameterName}`);
+  }
+
+  const value = values[0].trim();
+  if (hasApiFile) {
+    const recordingPath = validateRecordingPath(value, parameterName);
+    return {
+      sourcePath: `ivr2:${recordingPath}`,
+      recordingPath
+    };
+  }
+
+  if (!value.startsWith('ivr2:/')) {
+    throw new Error('what must be a full path beginning with ivr2:/');
+  }
+  const recordingPath = validateRecordingPath(value.slice('ivr2:'.length), parameterName, true);
+  return {
+    sourcePath: `ivr2:${recordingPath}`,
+    recordingPath
+  };
 }
 
 function parseListAllInformationId(value) {
@@ -116,9 +152,9 @@ function yemotApiUrl(endpoint, parameters, token) {
   return url;
 }
 
-async function downloadRecording(recordingPath, token) {
+async function downloadRecording(sourcePath, recordingPath, token) {
   const response = await fetch(
-    yemotApiUrl('DownloadFile', { path: `ivr2:${recordingPath}` }, token),
+    yemotApiUrl('DownloadFile', { path: sourcePath }, token),
     { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) }
   );
   if (!response.ok) {
@@ -145,11 +181,11 @@ async function downloadRecording(recordingPath, token) {
   };
 }
 
-async function copyRecording(recordingPath, target, token) {
+async function copyRecording(sourcePath, target, token) {
   const response = await fetch(
     yemotApiUrl('FileAction', {
       action: 'copy',
-      what: `ivr2:${recordingPath}`,
+      what: sourcePath,
       target
     }, token),
     { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) }
@@ -416,7 +452,7 @@ function reportFailure(stage, error) {
 async function processRecording(job, env) {
   const extension = getExtension(job.recordingPath);
   const primaryCopyTask = copyRecording(
-    job.recordingPath,
+    job.sourcePath,
     `ivr2:2/ListAllInformation/${job.listAllInformationId}`,
     env.YEMOT_TOKEN
   ).then(
@@ -425,7 +461,11 @@ async function processRecording(job, env) {
   );
 
   const transcriptionTask = (async () => {
-    const { audio, mimeType } = await downloadRecording(job.recordingPath, env.YEMOT_TOKEN);
+    const { audio, mimeType } = await downloadRecording(
+      job.sourcePath,
+      job.recordingPath,
+      env.YEMOT_TOKEN
+    );
     const transcript = await transcribeAudio(audio, mimeType, env);
     const document = await createWordDocument(transcript, job.username, job.timestamp);
     return { ok: true, document };
@@ -448,7 +488,7 @@ async function processRecording(job, env) {
   if (!copyResult.ok || !transcriptionResult.ok) {
     try {
       await copyRecording(
-        job.recordingPath,
+        job.sourcePath,
         `ivr2:9/${job.username}${job.timestamp}${extension}`,
         env.YEMOT_TOKEN
       );
@@ -500,7 +540,7 @@ export default {
     try {
       validateConfiguration(env);
       job = {
-        recordingPath: parseRecordingPath(getSingleQueryValue(url.searchParams, 'ApiFile')),
+        ...parseRecordingSource(url.searchParams),
         listAllInformationId: parseListAllInformationId(
           getSingleQueryValue(url.searchParams, 'ApiEnterID')
         ),
