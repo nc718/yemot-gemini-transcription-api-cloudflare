@@ -7,12 +7,6 @@
   "vars": {
     "GEMINI_MODEL": "gemini-3.6-flash"
   },
-  "r2_buckets": [
-    {
-      "binding": "TRANSCRIPTS_BUCKET",
-      "bucket_name": "yemot-transcripts"
-    }
-  ],
   "queues": {
     "producers": [
       {
