@@ -202,7 +202,7 @@ async function copyRecording(sourcePath, target, token) {
 
 async function transcribeAudio(audio, mimeType, env) {
   const url = new URL(
-    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(env.GEMINI_MODEL || 'gemini-3.1-flash-lite')}:generateContent`
+    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(env.GEMINI_MODEL || 'gemini-3.6-flash')}:generateContent`
   );
   url.searchParams.set('key', env.GEMINI_API_KEY);
 
@@ -230,7 +230,17 @@ async function transcribeAudio(audio, mimeType, env) {
   });
 
   if (!response.ok) {
-    throw new Error(`Gemini returned HTTP ${response.status}`);
+    const responseBody = await response.text();
+    let detail = '';
+    try {
+      const errorResponse = JSON.parse(responseBody);
+      detail = errorResponse.error?.message || '';
+    } catch {
+      detail = responseBody.slice(0, 400);
+    }
+    throw new Error(
+      `Gemini returned HTTP ${response.status}${detail ? `: ${detail}` : ''}`
+    );
   }
 
   const result = await response.json();
@@ -239,7 +249,10 @@ async function transcribeAudio(audio, mimeType, env) {
     .join('')
     .trim();
   if (!transcript) {
-    throw new Error('Gemini returned an empty transcription');
+    const reason = result.promptFeedback?.blockReason
+      || result.candidates?.[0]?.finishReason
+      || 'no transcript text in response';
+    throw new Error(`Gemini returned no transcription: ${reason}`);
   }
   return transcript;
 }
@@ -451,9 +464,26 @@ async function sendTranscriptEmail(job, document, env) {
   }
 }
 
-function reportFailure(stage, error) {
+function reportFailure(stage, error, env = {}) {
   const errorType = error instanceof Error ? error.name : 'UnknownError';
-  console.error(JSON.stringify({ event: 'recording_job_failure', stage, errorType }));
+  let errorMessage = error instanceof Error
+    ? error.message
+    : String(error);
+  for (const secret of [
+    env.YEMOT_TOKEN,
+    env.GEMINI_API_KEY,
+    env.GMAIL_APP_PASSWORD
+  ]) {
+    if (typeof secret === 'string' && secret.length > 0) {
+      errorMessage = errorMessage.split(secret).join('[REDACTED]');
+    }
+  }
+  console.error(JSON.stringify({
+    event: 'recording_job_failure',
+    stage,
+    errorType,
+    errorMessage: errorMessage.slice(0, 500)
+  }));
 }
 
 async function processRecording(job, env) {
@@ -468,14 +498,21 @@ async function processRecording(job, env) {
   );
 
   const transcriptionTask = (async () => {
-    const { audio, mimeType } = await downloadRecording(
-      job.sourcePath,
-      job.recordingPath,
-      env.YEMOT_TOKEN
-    );
-    const transcript = await transcribeAudio(audio, mimeType, env);
-    const document = await createWordDocument(transcript, job.username, job.timestamp);
-    return { ok: true, document };
+    let stage = 'download_recording';
+    try {
+      const { audio, mimeType } = await downloadRecording(
+        job.sourcePath,
+        job.recordingPath,
+        env.YEMOT_TOKEN
+      );
+      stage = 'gemini_transcription';
+      const transcript = await transcribeAudio(audio, mimeType, env);
+      stage = 'create_word_document';
+      const document = await createWordDocument(transcript, job.username, job.timestamp);
+      return { ok: true, document };
+    } catch (error) {
+      throw new Error(`${stage}: ${error instanceof Error ? error.message : String(error)}`);
+    }
   })().then(
     (result) => result,
     (error) => ({ ok: false, error })
@@ -486,10 +523,10 @@ async function processRecording(job, env) {
     transcriptionTask
   ]);
   if (!copyResult.ok) {
-    reportFailure('copy_to_list_all_information_folder', copyResult.error);
+    reportFailure('copy_to_list_all_information_folder', copyResult.error, env);
   }
   if (!transcriptionResult.ok) {
-    reportFailure('transcribe_or_create_docx', transcriptionResult.error);
+    reportFailure('transcribe_or_create_docx', transcriptionResult.error, env);
   }
 
   if (!copyResult.ok || !transcriptionResult.ok) {
@@ -501,15 +538,20 @@ async function processRecording(job, env) {
       );
       console.info(JSON.stringify({ event: 'recording_job_fallback_copy_completed' }));
     } catch (error) {
-      reportFailure('fallback_copy_to_folder_9', error);
+      reportFailure('fallback_copy_to_folder_9', error, env);
     }
   }
 
   if (!transcriptionResult.ok) {
-    throw new Error('Recording transcription failed');
+    throw transcriptionResult.error;
   }
 
-  await sendTranscriptEmail(job, transcriptionResult.document, env);
+  try {
+    await sendTranscriptEmail(job, transcriptionResult.document, env);
+  } catch (error) {
+    reportFailure('send_transcript_email', error, env);
+    throw error;
+  }
   console.info(JSON.stringify({ event: 'recording_job_completed' }));
 }
 
@@ -565,7 +607,7 @@ export default {
     try {
       await env.TRANSCRIPTION_JOBS.send(job);
     } catch (error) {
-      reportFailure('enqueue_recording_job', error);
+      reportFailure('enqueue_recording_job', error, env);
       return textResponse('Could not enqueue transcription request', 503);
     }
 
@@ -578,7 +620,7 @@ export default {
         await processRecording(message.body, env);
         message.ack();
       } catch (error) {
-        reportFailure('queue_job_attempt', error);
+        reportFailure('queue_job_attempt', error, env);
         message.retry();
       }
     }
