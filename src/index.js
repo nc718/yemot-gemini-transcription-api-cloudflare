@@ -356,7 +356,7 @@ async function transcribeAudio(recording, env) {
           {
             parts: [
               {
-                text: 'Transcribe the audio verbatim. Return only the spoken words, in the language spoken. Do not summarize or add commentary.'
+                text: 'תמלל את כל הדיבור בהקלטה במדויק, בשפה שבה הוא נאמר. אל תסכם, אל תתרגם, אל תנסח מחדש ואל תשלים מילים לפי ההקשר. שמור על סדר המילים; הוסף פיסוק בסיסי לפי הצורך. אם קטע אינו מובן, סמן אותו כ-[לא ברור]. החזר את התמלול בלבד, בלי תיאור של הצלילים, הקדמה או הסברים.'
               },
               {
                 file_data: {
@@ -366,7 +366,10 @@ async function transcribeAudio(recording, env) {
               }
             ]
           }
-        ]
+        ],
+        generationConfig: {
+          temperature: 0.1
+        }
       }),
       signal: AbortSignal.timeout(GEMINI_GENERATION_TIMEOUT_MS)
     });
