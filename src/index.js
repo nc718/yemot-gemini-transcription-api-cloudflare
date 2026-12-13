@@ -344,7 +344,7 @@ async function transcribeAudio(recording, env) {
     await waitForGeminiFile(file, env);
 
     const url = new URL(
-      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(env.GEMINI_MODEL || 'gemini-3.7-flash')}:generateContent`
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(env.GEMINI_MODEL || 'gemini-3.6-flash')}:generateContent`
     );
     url.searchParams.set('key', env.GEMINI_API_KEY);
 
