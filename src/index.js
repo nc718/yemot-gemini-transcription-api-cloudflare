@@ -1,6 +1,6 @@
 import { connect } from 'cloudflare:sockets';
 
-const MAX_GEMINI_FILE_BYTES = 2_000_000_000;
+const MAX_GEMINI_INPUT_BYTES = 500 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 60_000;
 const GEMINI_UPLOAD_TIMEOUT_MS = 15 * 60_000;
 const GEMINI_GENERATION_TIMEOUT_MS = 15 * 60_000;
@@ -177,8 +177,8 @@ async function downloadRecording(sourcePath, recordingPath, token) {
   if (!Number.isSafeInteger(size) || size <= 0) {
     throw new Error('Yemot recording response must include a valid Content-Length');
   }
-  if (size >= MAX_GEMINI_FILE_BYTES) {
-    throw new Error(`Recording must be smaller than the ${MAX_GEMINI_FILE_BYTES}-byte Gemini Files API limit`);
+  if (size > MAX_GEMINI_INPUT_BYTES) {
+    throw new Error(`Recording exceeds the ${MAX_GEMINI_INPUT_BYTES}-byte Gemini GenerateContent input limit`);
   }
   if (!response.body) {
     throw new Error('Yemot returned an empty recording');
