@@ -245,28 +245,35 @@ async function transcribeAudio(audio, mimeType, env) {
 }
 
 async function createWordDocument(transcript, username, timestamp) {
-  const { AlignmentType, Document, HeadingLevel, Packer, Paragraph } = await import('docx');
+  const { AlignmentType, Document, HeadingLevel, Packer, Paragraph, TextRun } = await import('docx');
+  const hebrewParagraph = (text, heading) => new Paragraph({
+    heading,
+    alignment: AlignmentType.RIGHT,
+    bidirectional: true,
+    children: [
+      new TextRun({
+        text: text || ' ',
+        rightToLeft: true,
+        language: {
+          value: 'he-IL',
+          bidirectional: 'he-IL'
+        },
+        font: {
+          ascii: 'Arial',
+          hAnsi: 'Arial',
+          cs: 'Arial'
+        }
+      })
+    ]
+  });
   const document = new Document({
     sections: [
       {
         children: [
-          new Paragraph({
-            text: 'תמלול הקלטה',
-            heading: HeadingLevel.HEADING_1,
-            alignment: AlignmentType.RIGHT
-          }),
-          new Paragraph({
-            text: `שם משתמש: ${username}`,
-            alignment: AlignmentType.RIGHT
-          }),
-          new Paragraph({
-            text: `זמן: ${timestamp}`,
-            alignment: AlignmentType.RIGHT
-          }),
-          ...transcript.split(/\r?\n/).map((line) => new Paragraph({
-            text: line || ' ',
-            alignment: AlignmentType.RIGHT
-          }))
+          hebrewParagraph('תמלול הקלטה', HeadingLevel.HEADING_1),
+          hebrewParagraph(`שם משתמש: ${username}`),
+          hebrewParagraph(`זמן: ${timestamp}`),
+          ...transcript.split(/\r?\n/).map((line) => hebrewParagraph(line))
         ]
       }
     ]
