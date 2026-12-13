@@ -217,6 +217,29 @@ function geminiApiUrl(path, apiKey) {
   return url;
 }
 
+function getGeminiApiKeys(env) {
+  const keys = [];
+  const add = (value) => {
+    for (const key of String(value || '').split(',')) {
+      const trimmed = key.trim();
+      if (trimmed && !keys.includes(trimmed)) {
+        keys.push(trimmed);
+      }
+    }
+  };
+  add(env.GEMINI_API_KEYS);
+  for (let index = 1; index <= 20; index += 1) {
+    add(env[`GEMINI_API_KEY_${index}`]);
+  }
+  add(env.GEMINI_API_KEY);
+  return keys;
+}
+
+function isGeminiQuotaError(error) {
+  const detail = error instanceof Error ? error.message : String(error);
+  return /(?:HTTP 429|RESOURCE_EXHAUSTED|quota|rate.?limit|too many requests)/iu.test(detail);
+}
+
 async function readGeminiError(response) {
   const responseBody = await response.text();
   try {
@@ -227,9 +250,9 @@ async function readGeminiError(response) {
   }
 }
 
-async function uploadRecordingToGemini(recording, env) {
+async function uploadRecordingToGemini(recording, apiKey) {
   const startUrl = new URL('https://generativelanguage.googleapis.com/upload/v1beta/files');
-  startUrl.searchParams.set('key', env.GEMINI_API_KEY);
+  startUrl.searchParams.set('key', apiKey);
   const startResponse = await fetch(startUrl, {
     method: 'POST',
     headers: {
@@ -299,7 +322,7 @@ function geminiFileUrl(fileName, apiKey) {
   return geminiApiUrl(path, apiKey);
 }
 
-async function waitForGeminiFile(file, env) {
+async function waitForGeminiFile(file, apiKey) {
   const deadline = Date.now() + GEMINI_FILE_PROCESSING_TIMEOUT_MS;
   let currentFile = file;
   let delayMs = 1_000;
@@ -309,7 +332,7 @@ async function waitForGeminiFile(file, env) {
     }
     await new Promise((resolve) => setTimeout(resolve, delayMs));
     delayMs = Math.min(delayMs * 2, 10_000);
-    const response = await fetch(geminiFileUrl(file.name, env.GEMINI_API_KEY), {
+    const response = await fetch(geminiFileUrl(file.name, apiKey), {
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
     });
     if (!response.ok) {
@@ -326,8 +349,8 @@ async function waitForGeminiFile(file, env) {
   }
 }
 
-async function deleteGeminiFile(fileName, env) {
-  const response = await fetch(geminiFileUrl(fileName, env.GEMINI_API_KEY), {
+async function deleteGeminiFile(fileName, apiKey) {
+  const response = await fetch(geminiFileUrl(fileName, apiKey), {
     method: 'DELETE',
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
   });
@@ -338,70 +361,89 @@ async function deleteGeminiFile(fileName, env) {
 }
 
 async function transcribeAudio(recording, env) {
-  let file;
-  try {
-    file = await uploadRecordingToGemini(recording, env);
-    await waitForGeminiFile(file, env);
+  const apiKeys = getGeminiApiKeys(env);
+  if (!apiKeys.length) {
+    throw new Error('Missing required secret: GEMINI_API_KEYS or GEMINI_API_KEY');
+  }
 
-    const url = new URL(
-      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(env.GEMINI_MODEL || 'gemini-3.6-flash')}:generateContent`
-    );
-    url.searchParams.set('key', env.GEMINI_API_KEY);
+  for (let keyIndex = 0; keyIndex < apiKeys.length; keyIndex += 1) {
+    const apiKey = apiKeys[keyIndex];
+    let file;
+    try {
+      file = await uploadRecordingToGemini(recording, apiKey);
+      await waitForGeminiFile(file, apiKey);
 
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        contents: [
-          {
-            parts: [
-              {
-                text: 'תמלל את כל הדיבור בהקלטה במדויק בעברית, בארמית ובלשון הקודש, שעשויות להיות מעורבות זו בזו. אל תתרגם ואל תשנה את שפת המקור. אל תסכם, אל תנסח מחדש ואל תשלים מילים לפי ההקשר. שמור על סדר המילים; הוסף פיסוק בסיסי לפי הצורך. אם קטע אינו מובן, סמן אותו כ-[לא ברור]. החזר את התמלול בלבד, בלי תיאור של הצלילים, הקדמה או הסברים.\n\nתמלל רק מילים שנשמעות בבירור בהקלטה. אל תמציא, אל תוסיף ואל תנחש מילים, משפטים, שמות או פרטים שאינם נשמעים בפועל, גם אם הם מתבקשים מההקשר. אל תכתוב תוכן עבור קטעים של שקט, רעש או מוזיקה. כשאינך בטוח מה נאמר, כתוב [לא ברור] במקום לנחש. כשחלק מהטקסט כולל מספרים כתוב אותם כמילים ולא כמספרים.'
-              },
-              {
-                file_data: {
-                  mime_type: file.mimeType || recording.mimeType,
-                  file_uri: file.uri
-                }
-              }
-            ]
-          }
-        ],
-        generationConfig: {
-          temperature: 0
-        }
-      }),
-      signal: AbortSignal.timeout(GEMINI_GENERATION_TIMEOUT_MS)
-    });
-
-    if (!response.ok) {
-      const detail = await readGeminiError(response);
-      throw new Error(
-        `Gemini returned HTTP ${response.status}${detail ? `: ${detail}` : ''}`
+      const url = new URL(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(env.GEMINI_MODEL || 'gemini-3.6-flash')}:generateContent`
       );
-    }
+      url.searchParams.set('key', apiKey);
 
-    const result = await response.json();
-    const transcript = result.candidates?.[0]?.content?.parts
-      ?.map((part) => part.text || '')
-      .join('')
-      .trim();
-    if (!transcript) {
-      const reason = result.promptFeedback?.blockReason
-        || result.candidates?.[0]?.finishReason
-        || 'no transcript text in response';
-      throw new Error(`Gemini returned no transcription: ${reason}`);
-    }
-    return transcript;
-  } finally {
-    if (file?.name) {
-      try {
-        await deleteGeminiFile(file.name, env);
-      } catch (error) {
-        reportFailure('gemini_file_cleanup', error);
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [
+                {
+                  text: 'תמלל את כל הדיבור בהקלטה במדויק בעברית, בארמית ובלשון הקודש, שעשויות להיות מעורבות זו בזו. אל תתרגם ואל תשנה את שפת המקור. אל תסכם, אל תנסח מחדש ואל תשלים מילים לפי ההקשר. שמור על סדר המילים; הוסף פיסוק בסיסי לפי הצורך. אם קטע אינו מובן, סמן אותו כ-[לא ברור]. החזר את התמלול בלבד, בלי תיאור של הצלילים, הקדמה או הסברים.\n\nתמלל רק מילים שנשמעות בבירור בהקלטה. אל תמציא, אל תוסיף ואל תנחש מילים, משפטים, שמות או פרטים שאינם נשמעים בפועל, גם אם הם מתבקשים מההקשר. אל תכתוב תוכן עבור קטעים של שקט, רעש או מוזיקה. כשאינך בטוח מה נאמר, כתוב [לא ברור] במקום לנחש. כשחלק מהטקסט כולל מספרים כתוב אותם כמילים ולא כמספרים.'
+                },
+                {
+                  file_data: {
+                    mime_type: file.mimeType || recording.mimeType,
+                    file_uri: file.uri
+                  }
+                }
+              ]
+            }
+          ],
+          generationConfig: {
+            temperature: 0
+          }
+        }),
+        signal: AbortSignal.timeout(GEMINI_GENERATION_TIMEOUT_MS)
+      });
+
+      if (!response.ok) {
+        const detail = await readGeminiError(response);
+        throw new Error(
+          `Gemini returned HTTP ${response.status}${detail ? `: ${detail}` : ''}`
+        );
+      }
+
+      const result = await response.json();
+      const transcript = result.candidates?.[0]?.content?.parts
+        ?.map((part) => part.text || '')
+        .join('')
+        .trim();
+      if (!transcript) {
+        const reason = result.promptFeedback?.blockReason
+          || result.candidates?.[0]?.finishReason
+          || 'no transcript text in response';
+        throw new Error(`Gemini returned no transcription: ${reason}`);
+      }
+      return transcript;
+    } catch (error) {
+      if (keyIndex + 1 >= apiKeys.length || !isGeminiQuotaError(error)) {
+        throw error;
+      }
+      console.warn(JSON.stringify({
+        event: 'gemini_quota_fallback',
+        failedKeyIndex: keyIndex + 1,
+        nextKeyIndex: keyIndex + 2
+      }));
+    } finally {
+      if (file?.name) {
+        try {
+          await deleteGeminiFile(file.name, apiKey);
+        } catch (error) {
+          reportFailure('gemini_file_cleanup', error);
+        }
       }
     }
   }
+
+  throw new Error('Gemini transcription failed with all configured API keys');
 }
 
 async function createWordDocument(transcript, username, timestamp) {
@@ -698,7 +740,7 @@ function textResponse(body, status = 200) {
 function validateConfiguration(env) {
   const missing = [];
   if (!env.YEMOT_TOKEN) missing.push('YEMOT_TOKEN');
-  if (!env.GEMINI_API_KEY) missing.push('GEMINI_API_KEY');
+  if (getGeminiApiKeys(env).length === 0) missing.push('GEMINI_API_KEYS or GEMINI_API_KEY');
   if (!env.GMAIL_USER) missing.push('GMAIL_USER');
   if (!env.GMAIL_APP_PASSWORD) missing.push('GMAIL_APP_PASSWORD');
   if (!env.EMAIL_TO) missing.push('EMAIL_TO');
