@@ -1,7 +1,10 @@
 import { connect } from 'cloudflare:sockets';
 
-const MAX_INLINE_AUDIO_BYTES = 18 * 1024 * 1024;
+const MAX_GEMINI_FILE_BYTES = 2_000_000_000;
 const REQUEST_TIMEOUT_MS = 60_000;
+const GEMINI_UPLOAD_TIMEOUT_MS = 15 * 60_000;
+const GEMINI_GENERATION_TIMEOUT_MS = 15 * 60_000;
+const GEMINI_FILE_PROCESSING_TIMEOUT_MS = 2 * 60_000;
 const SMTP_HOST = 'smtp.gmail.com';
 const SMTP_PORT = 465;
 
@@ -155,7 +158,7 @@ function yemotApiUrl(endpoint, parameters, token) {
 async function downloadRecording(sourcePath, recordingPath, token) {
   const response = await fetch(
     yemotApiUrl('DownloadFile', { path: sourcePath }, token),
-    { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) }
+    { signal: AbortSignal.timeout(GEMINI_UPLOAD_TIMEOUT_MS) }
   );
   if (!response.ok) {
     throw new Error(`Yemot DownloadFile returned HTTP ${response.status}`);
@@ -167,17 +170,25 @@ async function downloadRecording(sourcePath, recordingPath, token) {
     throw new Error(body.message || body.responseStatus || 'Yemot returned an API error');
   }
 
-  const audio = new Uint8Array(await response.arrayBuffer());
-  if (audio.length === 0) {
-    throw new Error('Yemot returned an empty recording');
+  const contentLength = response.headers.get('content-length');
+  const size = contentLength && /^\d+$/.test(contentLength)
+    ? Number(contentLength)
+    : NaN;
+  if (!Number.isSafeInteger(size) || size <= 0) {
+    throw new Error('Yemot recording response must include a valid Content-Length');
   }
-  if (audio.length > MAX_INLINE_AUDIO_BYTES) {
-    throw new Error(`Recording exceeds the ${MAX_INLINE_AUDIO_BYTES}-byte Gemini inline limit`);
+  if (size >= MAX_GEMINI_FILE_BYTES) {
+    throw new Error(`Recording must be smaller than the ${MAX_GEMINI_FILE_BYTES}-byte Gemini Files API limit`);
+  }
+  if (!response.body) {
+    throw new Error('Yemot returned an empty recording');
   }
 
   return {
-    audio,
-    mimeType: getAudioMimeType(recordingPath, contentType)
+    body: response.body,
+    size,
+    mimeType: getAudioMimeType(recordingPath, contentType),
+    displayName: recordingPath.split('/').pop() || 'recording'
   };
 }
 
@@ -200,61 +211,194 @@ async function copyRecording(sourcePath, target, token) {
   }
 }
 
-async function transcribeAudio(audio, mimeType, env) {
-  const url = new URL(
-    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(env.GEMINI_MODEL || 'gemini-3.6-flash')}:generateContent`
-  );
-  url.searchParams.set('key', env.GEMINI_API_KEY);
+function geminiApiUrl(path, apiKey) {
+  const url = new URL(`https://generativelanguage.googleapis.com/v1beta/${path}`);
+  url.searchParams.set('key', apiKey);
+  return url;
+}
 
-  const response = await fetch(url, {
+async function readGeminiError(response) {
+  const responseBody = await response.text();
+  try {
+    const errorResponse = JSON.parse(responseBody);
+    return errorResponse.error?.message || responseBody.slice(0, 400);
+  } catch {
+    return responseBody.slice(0, 400);
+  }
+}
+
+async function uploadRecordingToGemini(recording, env) {
+  const startUrl = new URL('https://generativelanguage.googleapis.com/upload/v1beta/files');
+  startUrl.searchParams.set('key', env.GEMINI_API_KEY);
+  const startResponse = await fetch(startUrl, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      contents: [
-        {
-          parts: [
-            {
-              text: 'Transcribe the audio verbatim. Return only the spoken words, in the language spoken. Do not summarize or add commentary.'
-            },
-            {
-              inline_data: {
-                mime_type: mimeType,
-                data: toBase64(audio)
-              }
-            }
-          ]
-        }
-      ]
-    }),
+    headers: {
+      'content-type': 'application/json',
+      'x-goog-upload-protocol': 'resumable',
+      'x-goog-upload-command': 'start',
+      'x-goog-upload-header-content-length': String(recording.size),
+      'x-goog-upload-header-content-type': recording.mimeType
+    },
+    body: JSON.stringify({ file: { display_name: recording.displayName } }),
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
   });
+  if (!startResponse.ok) {
+    const detail = await readGeminiError(startResponse);
+    throw new Error(`Gemini file upload initialization returned HTTP ${startResponse.status}${detail ? `: ${detail}` : ''}`);
+  }
 
-  if (!response.ok) {
-    const responseBody = await response.text();
-    let detail = '';
-    try {
-      const errorResponse = JSON.parse(responseBody);
-      detail = errorResponse.error?.message || '';
-    } catch {
-      detail = responseBody.slice(0, 400);
+  const uploadUrlValue = startResponse.headers.get('x-goog-upload-url');
+  if (!uploadUrlValue) {
+    throw new Error('Gemini did not return a resumable upload URL');
+  }
+  const uploadUrl = new URL(uploadUrlValue);
+  if (uploadUrl.protocol !== 'https:' || uploadUrl.hostname !== 'generativelanguage.googleapis.com') {
+    throw new Error('Gemini returned an unexpected resumable upload URL');
+  }
+
+  let uploadedBytes = 0;
+  const verifiedBody = recording.body.pipeThrough(new TransformStream({
+    transform(chunk, controller) {
+      uploadedBytes += chunk.byteLength;
+      if (uploadedBytes > recording.size) {
+        throw new Error('Yemot recording exceeded its declared Content-Length');
+      }
+      controller.enqueue(chunk);
+    },
+    flush() {
+      if (uploadedBytes !== recording.size) {
+        throw new Error('Yemot recording did not match its declared Content-Length');
+      }
     }
-    throw new Error(
-      `Gemini returned HTTP ${response.status}${detail ? `: ${detail}` : ''}`
-    );
+  }));
+  const uploadResponse = await fetch(uploadUrl, {
+    method: 'POST',
+    headers: {
+      'content-type': recording.mimeType,
+      'x-goog-upload-offset': '0',
+      'x-goog-upload-command': 'upload, finalize'
+    },
+    body: verifiedBody,
+    signal: AbortSignal.timeout(GEMINI_UPLOAD_TIMEOUT_MS)
+  });
+  if (!uploadResponse.ok) {
+    const detail = await readGeminiError(uploadResponse);
+    throw new Error(`Gemini file upload returned HTTP ${uploadResponse.status}${detail ? `: ${detail}` : ''}`);
   }
 
-  const result = await response.json();
-  const transcript = result.candidates?.[0]?.content?.parts
-    ?.map((part) => part.text || '')
-    .join('')
-    .trim();
-  if (!transcript) {
-    const reason = result.promptFeedback?.blockReason
-      || result.candidates?.[0]?.finishReason
-      || 'no transcript text in response';
-    throw new Error(`Gemini returned no transcription: ${reason}`);
+  const result = await uploadResponse.json();
+  const file = result.file;
+  if (!file?.name || !file.uri) {
+    throw new Error('Gemini file upload response did not include a file name and URI');
   }
-  return transcript;
+  return file;
+}
+
+function geminiFileUrl(fileName, apiKey) {
+  const path = fileName.split('/').map(encodeURIComponent).join('/');
+  return geminiApiUrl(path, apiKey);
+}
+
+async function waitForGeminiFile(file, env) {
+  const deadline = Date.now() + GEMINI_FILE_PROCESSING_TIMEOUT_MS;
+  let currentFile = file;
+  let delayMs = 1_000;
+  while (currentFile.state === 'PROCESSING' || currentFile.state === 'STATE_UNSPECIFIED') {
+    if (Date.now() >= deadline) {
+      throw new Error('Gemini file processing timed out');
+    }
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    delayMs = Math.min(delayMs * 2, 10_000);
+    const response = await fetch(geminiFileUrl(file.name, env.GEMINI_API_KEY), {
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+    });
+    if (!response.ok) {
+      const detail = await readGeminiError(response);
+      throw new Error(`Gemini file status returned HTTP ${response.status}${detail ? `: ${detail}` : ''}`);
+    }
+    currentFile = await response.json();
+    if (currentFile.state === 'FAILED') {
+      throw new Error(currentFile.error?.message || 'Gemini could not process the uploaded file');
+    }
+  }
+  if (currentFile.state !== 'ACTIVE') {
+    throw new Error(`Gemini file is not ready (state: ${currentFile.state})`);
+  }
+}
+
+async function deleteGeminiFile(fileName, env) {
+  const response = await fetch(geminiFileUrl(fileName, env.GEMINI_API_KEY), {
+    method: 'DELETE',
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+  });
+  if (!response.ok) {
+    const detail = await readGeminiError(response);
+    throw new Error(`Gemini file deletion returned HTTP ${response.status}${detail ? `: ${detail}` : ''}`);
+  }
+}
+
+async function transcribeAudio(recording, env) {
+  let file;
+  try {
+    file = await uploadRecordingToGemini(recording, env);
+    await waitForGeminiFile(file, env);
+
+    const url = new URL(
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(env.GEMINI_MODEL || 'gemini-3.6-flash')}:generateContent`
+    );
+    url.searchParams.set('key', env.GEMINI_API_KEY);
+
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        contents: [
+          {
+            parts: [
+              {
+                text: 'Transcribe the audio verbatim. Return only the spoken words, in the language spoken. Do not summarize or add commentary.'
+              },
+              {
+                file_data: {
+                  mime_type: file.mimeType || recording.mimeType,
+                  file_uri: file.uri
+                }
+              }
+            ]
+          }
+        ]
+      }),
+      signal: AbortSignal.timeout(GEMINI_GENERATION_TIMEOUT_MS)
+    });
+
+    if (!response.ok) {
+      const detail = await readGeminiError(response);
+      throw new Error(
+        `Gemini returned HTTP ${response.status}${detail ? `: ${detail}` : ''}`
+      );
+    }
+
+    const result = await response.json();
+    const transcript = result.candidates?.[0]?.content?.parts
+      ?.map((part) => part.text || '')
+      .join('')
+      .trim();
+    if (!transcript) {
+      const reason = result.promptFeedback?.blockReason
+        || result.candidates?.[0]?.finishReason
+        || 'no transcript text in response';
+      throw new Error(`Gemini returned no transcription: ${reason}`);
+    }
+    return transcript;
+  } finally {
+    if (file?.name) {
+      try {
+        await deleteGeminiFile(file.name, env);
+      } catch (error) {
+        reportFailure('gemini_file_cleanup', error);
+      }
+    }
+  }
 }
 
 async function createWordDocument(transcript, username, timestamp) {
@@ -464,20 +608,11 @@ async function sendTranscriptEmail(job, document, env) {
   }
 }
 
-function reportFailure(stage, error, env = {}) {
+function reportFailure(stage, error) {
   const errorType = error instanceof Error ? error.name : 'UnknownError';
-  let errorMessage = error instanceof Error
+  const errorMessage = error instanceof Error
     ? error.message
     : String(error);
-  for (const secret of [
-    env.YEMOT_TOKEN,
-    env.GEMINI_API_KEY,
-    env.GMAIL_APP_PASSWORD
-  ]) {
-    if (typeof secret === 'string' && secret.length > 0) {
-      errorMessage = errorMessage.split(secret).join('[REDACTED]');
-    }
-  }
   console.error(JSON.stringify({
     event: 'recording_job_failure',
     stage,
@@ -500,13 +635,13 @@ async function processRecording(job, env) {
   const transcriptionTask = (async () => {
     let stage = 'download_recording';
     try {
-      const { audio, mimeType } = await downloadRecording(
+      const recording = await downloadRecording(
         job.sourcePath,
         job.recordingPath,
         env.YEMOT_TOKEN
       );
       stage = 'gemini_transcription';
-      const transcript = await transcribeAudio(audio, mimeType, env);
+      const transcript = await transcribeAudio(recording, env);
       stage = 'create_word_document';
       const document = await createWordDocument(transcript, job.username, job.timestamp);
       return { ok: true, document };
@@ -523,10 +658,10 @@ async function processRecording(job, env) {
     transcriptionTask
   ]);
   if (!copyResult.ok) {
-    reportFailure('copy_to_list_all_information_folder', copyResult.error, env);
+    reportFailure('copy_to_list_all_information_folder', copyResult.error);
   }
   if (!transcriptionResult.ok) {
-    reportFailure('transcribe_or_create_docx', transcriptionResult.error, env);
+    reportFailure('transcribe_or_create_docx', transcriptionResult.error);
   }
 
   if (!copyResult.ok || !transcriptionResult.ok) {
@@ -538,20 +673,15 @@ async function processRecording(job, env) {
       );
       console.info(JSON.stringify({ event: 'recording_job_fallback_copy_completed' }));
     } catch (error) {
-      reportFailure('fallback_copy_to_folder_9', error, env);
+      reportFailure('fallback_copy_to_folder_9', error);
     }
   }
 
   if (!transcriptionResult.ok) {
-    throw transcriptionResult.error;
+    throw new Error('Recording transcription failed');
   }
 
-  try {
-    await sendTranscriptEmail(job, transcriptionResult.document, env);
-  } catch (error) {
-    reportFailure('send_transcript_email', error, env);
-    throw error;
-  }
+  await sendTranscriptEmail(job, transcriptionResult.document, env);
   console.info(JSON.stringify({ event: 'recording_job_completed' }));
 }
 
@@ -607,7 +737,7 @@ export default {
     try {
       await env.TRANSCRIPTION_JOBS.send(job);
     } catch (error) {
-      reportFailure('enqueue_recording_job', error, env);
+      reportFailure('enqueue_recording_job', error);
       return textResponse('Could not enqueue transcription request', 503);
     }
 
@@ -620,7 +750,7 @@ export default {
         await processRecording(message.body, env);
         message.ack();
       } catch (error) {
-        reportFailure('queue_job_attempt', error, env);
+        reportFailure('queue_job_attempt', error);
         message.retry();
       }
     }
