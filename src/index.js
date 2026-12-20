@@ -579,7 +579,7 @@ function createEmailMessage({ from, to, username, timestamp, document }) {
   return [
     `From: <${from}>`,
     `To: <${to}>`,
-    'Subject: Recording transcription',
+    'Subject: תמלול הקלטות',
     'MIME-Version: 1.0',
     `Content-Type: multipart/mixed; boundary="${boundary}"`,
     '',
@@ -587,7 +587,7 @@ function createEmailMessage({ from, to, username, timestamp, document }) {
     'Content-Type: text/plain; charset=UTF-8',
     'Content-Transfer-Encoding: 8bit',
     '',
-    'The recording transcription is attached as a Word document.',
+    'תמלול ההקלטה מצורף כקובץ וורד.',
     '',
     `--${boundary}`,
     'Content-Type: application/vnd.openxmlformats-officedocument.wordprocessingml.document',
