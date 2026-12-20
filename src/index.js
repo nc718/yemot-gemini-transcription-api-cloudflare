@@ -192,6 +192,43 @@ async function downloadRecording(sourcePath, recordingPath, token) {
   };
 }
 
+async function downloadListAllInformation(token) {
+  const response = await fetch(
+    yemotApiUrl('DownloadFile', { path: 'ivr2:EnterID/ListAllInformation.ini' }, token),
+    { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) }
+  );
+  if (!response.ok) {
+    throw new Error(`Yemot DownloadFile for ListAllInformation returned HTTP ${response.status}`);
+  }
+
+  const contentType = response.headers.get('content-type') || '';
+  if (contentType.toLowerCase().includes('application/json')) {
+    const body = await response.json();
+    throw new Error(body.message || body.responseStatus || 'Yemot returned an API error for ListAllInformation');
+  }
+
+  return await response.text();
+}
+
+function parseListAllInformation(content, listAllInformationId) {
+  const lines = content.split('\n');
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const columns = line.split(',');
+    if (columns.length > 0 && columns[0].trim() === listAllInformationId) {
+      // Column E (index 4) contains the email
+      if (columns.length > 4) {
+        const email = columns[4].trim();
+        if (email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+          return email;
+        }
+      }
+      break;
+    }
+  }
+  return null;
+}
+
 async function copyRecording(sourcePath, target, token) {
   const response = await fetch(
     yemotApiUrl('FileAction', {
@@ -374,7 +411,7 @@ async function transcribeAudio(recording, env) {
       await waitForGeminiFile(file, apiKey);
 
       const url = new URL(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(env.GEMINI_MODEL || 'gemini-3.1-flash-lite')}:generateContent`
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(env.GEMINI_MODEL || 'gemini-3.6-flash')}:generateContent`
       );
       url.searchParams.set('key', apiKey);
 
@@ -592,7 +629,23 @@ async function writeSmtp(writer, value) {
 
 async function sendTranscriptEmail(job, document, env) {
   const from = validateEmailAddress(env.GMAIL_USER, 'GMAIL_USER');
-  const to = validateEmailAddress(env.EMAIL_TO, 'EMAIL_TO');
+  let to = env.EMAIL_TO;
+  
+  // Try to get email from ListAllInformation
+  try {
+    const listAllContent = await downloadListAllInformation(env.YEMOT_TOKEN);
+    const userEmail = parseListAllInformation(listAllContent, job.listAllInformationId);
+    if (userEmail) {
+      to = userEmail;
+    }
+  } catch (error) {
+    console.warn(JSON.stringify({
+      event: 'list_all_information_fetch_failed',
+      error: error.message
+    }));
+  }
+  
+  to = validateEmailAddress(to, 'EMAIL_TO');
   const appPassword = env.GMAIL_APP_PASSWORD?.replace(/\s/g, '');
   if (!appPassword) {
     throw new Error('Missing required secret: GMAIL_APP_PASSWORD');
