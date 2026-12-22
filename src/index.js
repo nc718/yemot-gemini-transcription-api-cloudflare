@@ -425,7 +425,7 @@ function getGeminiApiKeys(env) {
 
 function getGeminiModels(env) {
   const models = [];
-  for (const value of [env.GEMINI_MODEL || 'gemini-3.6-flash', env.GEMINI_FALLBACK_MODELS]) {
+  for (const value of [env.GEMINI_MODEL || 'gemini-transcribe-1', env.GEMINI_FALLBACK_MODELS]) {
     for (const model of String(value || '').split(',')) {
       const trimmed = model.trim();
       if (trimmed && !models.includes(trimmed)) {
