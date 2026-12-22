@@ -1,6 +1,7 @@
 import { connect } from 'cloudflare:sockets';
 
 const MAX_GEMINI_INPUT_BYTES = 500 * 1024 * 1024;
+const YEMOT_UPLOAD_CHUNK_BYTES = 49 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 60_000;
 const GEMINI_UPLOAD_TIMEOUT_MS = 15 * 60_000;
 const GEMINI_GENERATION_TIMEOUT_MS = 15 * 60_000;
@@ -256,6 +257,126 @@ async function copyRecording(sourcePath, target, token) {
   }
 }
 
+async function readYemotUploadResponse(response, operation) {
+  if (!response.ok) {
+    throw new Error(`Yemot ${operation} returned HTTP ${response.status}`);
+  }
+  const result = await response.json();
+  if (
+    (result.responseStatus && result.responseStatus !== 'OK')
+    || result.success === false
+    || result.error
+  ) {
+    throw new Error(result.message || result.error || `Yemot ${operation} failed`);
+  }
+  return result;
+}
+
+async function uploadFallbackRecording(recording, fileName, token) {
+  const path = 'ivr2:9';
+  const uploadUrl = yemotApiUrl('UploadFile', {}, token);
+
+  if (recording.size <= YEMOT_UPLOAD_CHUNK_BYTES) {
+    const bytes = await new Response(recording.body).arrayBuffer();
+    if (bytes.byteLength !== recording.size) {
+      throw new Error('Yemot recording did not match its declared Content-Length');
+    }
+
+    const formData = new FormData();
+    formData.set('path', path);
+    formData.set('file', new File([bytes], fileName, { type: recording.mimeType }));
+    await readYemotUploadResponse(await fetch(uploadUrl, {
+      method: 'POST',
+      body: formData,
+      signal: AbortSignal.timeout(GEMINI_UPLOAD_TIMEOUT_MS)
+    }), 'UploadFile');
+    return;
+  }
+
+  const totalParts = Math.ceil(recording.size / YEMOT_UPLOAD_CHUNK_BYTES);
+  const uploadId = crypto.randomUUID();
+  const reader = recording.body.getReader();
+  const state = { done: false, pending: null };
+  let uploadedBytes = 0;
+
+  async function readChunk() {
+    const parts = [];
+    let size = 0;
+    while (size < YEMOT_UPLOAD_CHUNK_BYTES && !state.done) {
+      let chunk = state.pending;
+      state.pending = null;
+      if (!chunk) {
+        const result = await reader.read();
+        if (result.done) {
+          state.done = true;
+          break;
+        }
+        chunk = result.value;
+      }
+
+      const length = Math.min(chunk.byteLength, YEMOT_UPLOAD_CHUNK_BYTES - size);
+      parts.push(chunk.subarray(0, length));
+      size += length;
+      if (length < chunk.byteLength) {
+        state.pending = chunk.subarray(length);
+      }
+    }
+    return { parts, size };
+  }
+
+  try {
+    for (let partIndex = 0; partIndex < totalParts; partIndex += 1) {
+      const { parts, size } = await readChunk();
+      const expectedSize = Math.min(
+        YEMOT_UPLOAD_CHUNK_BYTES,
+        recording.size - uploadedBytes
+      );
+      if (size !== expectedSize) {
+        throw new Error('Yemot recording did not match its declared Content-Length');
+      }
+
+      const formData = new FormData();
+      formData.set('path', path);
+      formData.set('qquuid', uploadId);
+      formData.set('uploader', 'yemot-admin');
+      formData.set('qqfilename', fileName);
+      formData.set('qqtotalfilesize', String(recording.size));
+      formData.set('qqtotalparts', String(totalParts));
+      formData.set('qqchunksize', String(size));
+      formData.set('qqpartbyteoffset', String(uploadedBytes));
+      formData.set('qqpartindex', String(partIndex));
+      formData.set('qqfile', new Blob(parts), 'chunk');
+      await readYemotUploadResponse(await fetch(uploadUrl, {
+        method: 'POST',
+        body: formData,
+        signal: AbortSignal.timeout(GEMINI_UPLOAD_TIMEOUT_MS)
+      }), 'UploadFile chunk');
+      uploadedBytes += size;
+    }
+
+    const trailingData = state.pending || (await reader.read()).value;
+    if (uploadedBytes !== recording.size || trailingData) {
+      throw new Error('Yemot recording did not match its declared Content-Length');
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const finishUrl = yemotApiUrl('UploadFile?done', {}, token);
+  const finishData = new FormData();
+  finishData.set('path', path);
+  finishData.set('uploader', 'yemot-admin');
+  finishData.set('qquuid', uploadId);
+  finishData.set('qqfilename', fileName);
+  finishData.set('qqtotalfilesize', String(recording.size));
+  finishData.set('qqtotalparts', String(totalParts));
+  await readYemotUploadResponse(await fetch(finishUrl, {
+    method: 'POST',
+    body: finishData,
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+  }), 'UploadFile finalization');
+}
+
 function geminiApiUrl(path, apiKey) {
   const url = new URL(`https://generativelanguage.googleapis.com/v1beta/${path}`);
   url.searchParams.set('key', apiKey);
@@ -278,6 +399,19 @@ function getGeminiApiKeys(env) {
   }
   add(env.GEMINI_API_KEY);
   return keys;
+}
+
+function getGeminiModels(env) {
+  const models = [];
+  for (const value of [env.GEMINI_MODEL || 'gemini-3.6-flash', env.GEMINI_FALLBACK_MODELS]) {
+    for (const model of String(value || '').split(',')) {
+      const trimmed = model.trim();
+      if (trimmed && !models.includes(trimmed)) {
+        models.push(trimmed);
+      }
+    }
+  }
+  return models;
 }
 
 function isGeminiQuotaError(error) {
@@ -418,56 +552,109 @@ async function transcribeAudio(recording, env) {
       file = await uploadRecordingToGemini(recording, apiKey);
       await waitForGeminiFile(file, apiKey);
 
-      const url = new URL(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(env.GEMINI_MODEL || 'gemini-3.6-flash')}:generateContent`
-      );
-      url.searchParams.set('key', apiKey);
+      const models = getGeminiModels(env);
+      let lastModelError;
+      for (let modelIndex = 0; modelIndex < models.length; modelIndex += 1) {
+        const model = models[modelIndex];
+        try {
+          const url = new URL(
+            `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`
+          );
+          url.searchParams.set('key', apiKey);
 
-      const response = await fetch(url, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          contents: [
-            {
-              parts: [
+          const response = await fetch(url, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              contents: [
                 {
-                  text: 'תמלל את כל הדיבור בהקלטה במדויק בעברית, בארמית ובלשון הקודש, שעשויות להיות מעורבות זו בזו. אל תתרגם ואל תשנה את שפת המקור. אל תסכם, אל תנסח מחדש ואל תשלים מילים לפי ההקשר. שמור על סדר המילים; הוסף פיסוק בסיסי לפי הצורך. אם קטע אינו מובן, סמן אותו כ-[לא ברור]. החזר את התמלול בלבד, בלי תיאור של הצלילים, הקדמה או הסברים.\n\nתמלל רק מילים שנשמעות בבירור בהקלטה. אל תמציא, אל תוסיף ואל תנחש מילים, משפטים, שמות או פרטים שאינם נשמעים בפועל, גם אם הם מתבקשים מההקשר. אל תכתוב תוכן עבור קטעים של שקט, רעש או מוזיקה. כשאינך בטוח מה נאמר, כתוב [לא ברור] במקום לנחש. כשחלק מהטקסט כולל מספרים כתוב אותם כמילים ולא כמספרים.'
-                },
-                {
-                  file_data: {
-                    mime_type: file.mimeType || recording.mimeType,
-                    file_uri: file.uri
-                  }
+                  parts: [
+                    {
+                      text: `# תפקיד ומטרה
+אתה מתמלל מקצועי ומומחה לעריכה תורנית ותלמודית, בעל שליטה מוחלטת בעברית רבנית, לשון חז"ל, ארמית בבלית וירושלמית, הגייה ישיבתית, וספרות התורה לדורותיה (תנ"ך, ש"ס, ראשונים, אחרונים ופוסקים).
+משימתך היא לתמלל את קובץ השמע המצורף לטקסט כתוב ברמת דיוק של 100%, תוך שמירה קפדנית על שני עקרונות על: נאמנות מוחלטת למקור (מילה במילה) ועיצוב לפי כללי העריכה התורנית.
+
+# כלל ברזל ראשון: נאמנות מוחלטת למקור (Verbatim)
+1. מילה במילה ללא שינוי: תמלל בדיוק נמרץ את מה שהדובר אומר. אל תשמיט אף מילה, אל תסכם, אל תקצר, אל תשנה את סדר המילים ואל תשפר או תתקן את הניסוח או הדקדוק של הדובר.
+2. שמירה על סגנון הדיבור וההגייה הישיבתית: השאר מילות קישור, חזרות, ביטויי דיבור ומילים בהגייה ישיבתית בדיוק כפי שנאמרו (למשל: זאת אומרת, לכאורה, בוא נגיד, נו, פשט, לומדות, חילוק, רבותיי).
+3. איסור השלמת פסוקים ומאמרי חז"ל: אם הדובר מצטט רק חצי פסוק או קטע מגמרא ואומר וכוליה, תמלל רק את מה שיצא מפיו ואל תשלים את הציטוט מעצמך.
+
+# כלל ברזל שני: כללי כתיב ועריכה תורנית
+על אף הנאמנות המוחלטת למילים שנאמרו, אופן הכתיבה והעיצוב של הטקסט חייב להיעשות אך ורק לפי כללי העריכה התורנית הבאים:
+
+1. איסור מוחלט על שימוש בספרות (0-9): מספרים מונים, סודרים וכמויות ייכתבו תמיד במילים מלאות (לדוגמה: שלושה תירוצים, ארבעים יום, פעם שנייה, מאה ועשרים). ציוני מקורות, דפים, פרקים, סימנים ושנים ייכתבו באותיות עבריות (גימטריה) בלבד (לדוגמה: פרק ג, סימן שכח).
+
+2. ציון מראי מקומות וסוגריים: כאשר הדובר מציין מקור מדויק, הכנס את מיקום המקור לסוגריים עגולים מיד לאחר שם הספר או המסכת. מסכתות הש"ס: כתוב את אותיות הדף ללא גרשיים, ואת העמוד ציין בראשי תיבות: ע"א (עמוד א) או ע"ב (עמוד ב). דוגמה: אם הדובר אומר בסנהדרין יג עמוד ב, כתוב: בסנהדרין (יג ע"ב). ספרים אחרים (תנ"ך, רמב"ם, שו"ע וכו'): הכנס את הפרק או הסימן לסוגריים באותיות עבריות ללא גרשיים במספר האותיות.
+
+3. ראשי תיבות וקיצורים: כתוב בראשי תיבות מילים שנהגו בדיבור כראשי תיבות או שמקובל תמיד לכותבן כך בשמות ותארים: רש"י, רמב"ם, רמב"ן, שו"ע, רמ"א, חז"ל, ז"ל, ע"ה, הקב"ה. אבחנה חשובה בביטויים תלמודיים: אם הדובר הוגה את הביטוי במלואו (למשל: נפקא מינה, קא משמע לן, אף על גב), כתוב אותו במילים מלאות. כתוב בראשי תיבות (נפק"מ, קמ"ל) אך ורק אם הדובר הגה אותם בקיצור. יוצא מן הכלל הוא ציון העמודים ע"א ו-ע"ב שייכתבו תמיד בראשי תיבות בתוך הסוגריים.
+
+4. ארמית, שמות ספרים ומונחים תלמודיים: הקפד על כתיב תלמודי מסורתי ומדויק של מילים בארמית (לדוגמה: איבעיא להו, שקלא וטריא, מאי בינייהו, קשיא, תיובתא, לכתחילה, בדיעבד, לאו דווקא, הווה אמינא). שים לב למילים דומות בהגייה והכרע ביניהן לפי ההקשר התורני (למשל: לו לעומת לא או לאו, אם לעומת עם, אפילו לעומת על פי). דייק באיות שמות תנאים, אמוראים, ראשונים, אחרונים ושמות ספרים (למשל: קצות החושן, נתיבות המשפט, חזון איש, משנה ברורה, אגרות משה).
+
+5. שמות קודש: כאשר הדובר אומר השם (בהתייחסו לבורא עולם), כתוב: ה'. שמור על כתיב תורני מכובד כפי שנאמר: אלוקים (אם נאמר בקו"ף) או אלהים (אם נאמר בה"א בתוך ציטוט פסוק), הקב"ה.
+
+6. פיסוק, ציטוטים וחלוקה לפסקאות: פסק את הטקסט בצורה חכמה ובהירה המשקפת את המבנה הלוגי של השיעור (השקלא וטריא): השתמש רק בפיסוק פשוט של פסיקים ונקודות במקומם הנכון. אל תשתמש בסימני שאלה, סימני קריאה, נקודותיים, או כל סימן פיסוק מיוחד אחר. כמו כן אין להשתמש במירכאות כפולות. חלק את התמלול לפסקאות הגיוניות לפי התקדמות העניינים בשיעור, כדי שהטקסט יהיה נוח וקריא לעין.
+
+7. טיפול בשמע לא ברור: בשום אופן אל תנחש ואל תמציא מילים אם השמע משובש או בלתי שמיע. במקרה שמילה או משפט אינם ברורים, ציין זאת בסוגריים מרובעים, כך: [לא ברור].
+
+# דוגמאות להמחשה (שמע מול תמלול נדרש)
+- נאמר בשמע: אז בוא נראה, בגמרא במסכת בבא מציעא כא עמוד ב, הגמרא אומרת שיש פה שלושה דינים, ומאי נפקא מינה לדידן? אומר רש"י במקום...
+- תמלול תקין: אז בוא נראה, בגמרא במסכת בבא מציעא (כא ע"ב), הגמרא אומרת שיש פה שלושה דינים. ומאי נפקא מינה לדידן. אומר רש"י במקום...
+
+- נאמר בשמע: הפסוק פרק יב אומר והיה לכם למשמרת עד ארבעה עשר יום לחודש הזה וכוליה, לכאורה קשה פה קושיא עצומה של הרמב"ן.
+- תמלול תקין: הפסוק (פרק יב) אומר, והיה לכם למשמרת עד ארבעה עשר יום לחודש הזה וכוליה, לכאורה קשה פה קושיא עצומה של הרמב"ן.
+
+# פלט נדרש
+החזר אך ורק את התמלול המלא והמעוצב של קובץ השמע, ללא שום הקדמות, הערות סיום או הסברים מצדך.`
+                    },
+                    {
+                      file_data: {
+                        mime_type: file.mimeType || recording.mimeType,
+                        file_uri: file.uri
+                      }
+                    }
+                  ]
                 }
-              ]
-            }
-          ],
-          generationConfig: {
-            temperature: 0
+              ],
+              generationConfig: {
+                temperature: 0
+              }
+            }),
+            signal: AbortSignal.timeout(GEMINI_GENERATION_TIMEOUT_MS)
+          });
+
+          if (!response.ok) {
+            const detail = await readGeminiError(response);
+            throw new Error(
+              `Gemini returned HTTP ${response.status}${detail ? `: ${detail}` : ''}`
+            );
           }
-        }),
-        signal: AbortSignal.timeout(GEMINI_GENERATION_TIMEOUT_MS)
-      });
 
-      if (!response.ok) {
-        const detail = await readGeminiError(response);
-        throw new Error(
-          `Gemini returned HTTP ${response.status}${detail ? `: ${detail}` : ''}`
-        );
+          const result = await response.json();
+          const transcript = result.candidates?.[0]?.content?.parts
+            ?.map((part) => part.text || '')
+            .join('')
+            .trim();
+          if (!transcript) {
+            const reason = result.promptFeedback?.blockReason
+              || result.candidates?.[0]?.finishReason
+              || 'no transcript text in response';
+            throw new Error(`Gemini returned no transcription: ${reason}`);
+          }
+          return transcript;
+        } catch (error) {
+          lastModelError = error;
+          if (modelIndex + 1 >= models.length) {
+            throw error;
+          }
+          console.warn(JSON.stringify({
+            event: 'gemini_model_fallback',
+            failedModel: model,
+            nextModel: models[modelIndex + 1],
+            error: error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300)
+          }));
+        }
       }
-
-      const result = await response.json();
-      const transcript = result.candidates?.[0]?.content?.parts
-        ?.map((part) => part.text || '')
-        .join('')
-        .trim();
-      if (!transcript) {
-        const reason = result.promptFeedback?.blockReason
-          || result.candidates?.[0]?.finishReason
-          || 'no transcript text in response';
-        throw new Error(`Gemini returned no transcription: ${reason}`);
-      }
-      return transcript;
+      throw lastModelError || new Error('No Gemini models are configured');
     } catch (error) {
       if (keyIndex + 1 >= apiKeys.length || !isGeminiQuotaError(error)) {
         throw error;
@@ -773,14 +960,19 @@ async function processRecording(job, env, shouldCopyToPersonalFolder) {
 
   if (!copyResult.ok || !transcriptionResult.ok) {
     try {
-      await copyRecording(
+      const fallbackRecording = await downloadRecording(
         job.sourcePath,
-        `ivr2:9/${getFallbackRecordingFilename(job)}`,
+        job.recordingPath,
         env.YEMOT_TOKEN
       );
-      console.info(JSON.stringify({ event: 'recording_job_fallback_copy_completed' }));
+      await uploadFallbackRecording(
+        fallbackRecording,
+        getFallbackRecordingFilename(job),
+        env.YEMOT_TOKEN
+      );
+      console.info(JSON.stringify({ event: 'recording_job_fallback_upload_completed' }));
     } catch (error) {
-      reportFailure('fallback_copy_to_folder_9', error);
+      reportFailure('fallback_upload_to_folder_9', error);
     }
   }
 
